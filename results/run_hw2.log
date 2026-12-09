@@ -1,0 +1,20 @@
+=== 1. simulation (4000 random lines per seed) ===
+vectors per encoding: {0: 474, 1: 464, 2: 256, 3: 344, 4: 725, 5: 105, 6: 434, 7: 63, 15: 1135}
+BDI decompressor test: 4000 lines checked, 0 errors
+PASS
+v2 seed 1: BDI decompressor test: 4000 lines checked, 0 errors
+v2 seed 7: BDI decompressor test: 4000 lines checked, 0 errors
+v2 seed 99: BDI decompressor test: 4000 lines checked, 0 errors
+v2 seed 123: BDI decompressor test: 4000 lines checked, 0 errors
+=== 2. FPGA synthesis (Yosys 0.38+92) ===
+bdi_decomp: LUTs=5575 FFs=1062 CARRY4=768
+bdi_decomp_v2: LUTs=3773 FFs=1062 CARRY4=136
+=== 3. IHP SG13G2 synthesis (slow 1.08 V 125 C library) ===
+bdi_decomp: Number of cells: 13857  Chip area for module \bdi_decomp: 174642.463800
+bdi_decomp_v2: Number of cells: 8104  Chip area for module \bdi_decomp: 118984.307400
+=== 4. OpenROAD placement + static timing (5 ns clock, ideal clock tree) ===
+bdi_decomp slow: Design area 195043 u^2 62% utilization.  path delay 14.733 ns  power 1.36e-02 W
+bdi_decomp typ: Design area 194787 u^2 62% utilization.  path delay 9.349 ns  power 1.71e-02 W
+bdi_decomp_v2 slow: Design area 128893 u^2 60% utilization.  path delay 12.810 ns  power 1.22e-02 W
+bdi_decomp_v2 typ: Design area 128704 u^2 60% utilization.  path delay 8.169 ns  power 1.52e-02 W
+HW2 DONE

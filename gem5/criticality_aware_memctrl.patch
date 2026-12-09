@@ -1,0 +1,425 @@
+diff --git a/src/mem/MemCtrl.py b/src/mem/MemCtrl.py
+index 215ae271eb..dfc1aea557 100644
+--- a/src/mem/MemCtrl.py
++++ b/src/mem/MemCtrl.py
+@@ -98,6 +98,15 @@ class MemCtrl(QoSMemCtrl):
+     # serviced by the memory seeing the sum of the two
+     static_frontend_latency = Param.Latency("10ns", "Static frontend latency")
+     static_backend_latency = Param.Latency("10ns", "Static backend latency")
++    decomp_latency = Param.Latency("0ns", "Extra decompression latency on DRAM reads of compressed (non-critical) memory")
++    crit_requestor_prefix = Param.String("", "Requestors whose name starts with this prefix are critical and bypass the compression engine")
++    crit_ranges = VectorParam.AddrRange([], "Physical address ranges of critical memory (bypass the compression engine)")
++    crit_priority = Param.Bool(False, "Serve critical requests in the highest QoS priority queue (needs qos_priorities >= 2)")
++    meta_miss_rate = Param.Float(0.0, "Probability that a compressed read needs an extra metadata DRAM read")
++    overflow_rate = Param.Float(0.0, "Probability that a compressed write overflows and triggers relocation traffic")
++    reloc_lines = Param.Unsigned(4, "64-byte lines read and written per relocation")
++    meta_base = Param.Addr(0, "Base address of the compression metadata area")
++    engine_seed = Param.UInt64(1, "Seed of the compression engine random generator")
+ 
+     command_window = Param.Latency("10ns", "Static backend latency")
+     disable_sanity_check = Param.Bool(False, "Disable port resp Q size check")
+diff --git a/src/mem/mem_ctrl.cc b/src/mem/mem_ctrl.cc
+index 97c7741abd..664872c456 100644
+--- a/src/mem/mem_ctrl.cc
++++ b/src/mem/mem_ctrl.cc
+@@ -75,6 +75,16 @@ MemCtrl::MemCtrl(const MemCtrlParams &p) :
+     memSchedPolicy(p.mem_sched_policy),
+     frontendLatency(p.static_frontend_latency),
+     backendLatency(p.static_backend_latency),
++    decompLatency(p.decomp_latency),
++    critPrefix(p.crit_requestor_prefix),
++    critRanges(p.crit_ranges),
++    critPriority(p.crit_priority),
++    metaMissRate(p.meta_miss_rate),
++    overflowRate(p.overflow_rate),
++    relocLines(p.reloc_lines),
++    metaBase(p.meta_base),
++    rngState(p.engine_seed ? p.engine_seed : 1),
++    engineRequestorId(p.system->getRequestorId(this, "engine")),
+     commandWindow(p.command_window),
+     prevArrival(0),
+     stats(*this)
+@@ -438,6 +448,15 @@ MemCtrl::recvTimingReq(PacketPtr pkt)
+     // run the QoS scheduler and assign a QoS priority value to the packet
+     qosSchedule( { &readQueue, &writeQueue }, burst_size, pkt);
+ 
++    // patch v2: critical requests go to the highest priority queue
++    const bool pkt_critical = isCritical(pkt);
++    if (critPriority && numPriorities() > 1)
++        pkt->qosValue(pkt_critical ? numPriorities() - 1 : 0);
++    const bool engine_on = (metaMissRate > 0 || overflowRate > 0) &&
++        !pkt_critical;
++    const Addr engine_addr = pkt->getAddr();
++    const bool engine_write = pkt->isWrite();
++
+     // check local buffers and do not accept if full
+     if (pkt->isWrite()) {
+         assert(size != 0);
+@@ -481,6 +500,9 @@ MemCtrl::recvTimingReq(PacketPtr pkt)
+         }
+     }
+ 
++    if (engine_on)
++        engineTraffic(engine_addr, engine_write);
++
+     return true;
+ }
+ 
+@@ -509,14 +531,16 @@ MemCtrl::processRespondEvent(MemInterface* mem_intr,
+             // so we can now respond to the requestor
+             // @todo we probably want to have a different front end and back
+             // end latency for split packets
+-            accessAndRespond(mem_pkt->pkt, frontendLatency + backendLatency,
++            accessAndRespond(mem_pkt->pkt, frontendLatency + backendLatency +
++                             readExtraLatency(mem_pkt),
+                              mem_intr);
+             delete mem_pkt->burstHelper;
+             mem_pkt->burstHelper = NULL;
+         }
+     } else {
+         // it is not a split packet
+-        accessAndRespond(mem_pkt->pkt, frontendLatency + backendLatency,
++        accessAndRespond(mem_pkt->pkt, frontendLatency + backendLatency +
++                             readExtraLatency(mem_pkt),
+                          mem_intr);
+     }
+ 
+@@ -624,6 +648,16 @@ MemCtrl::accessAndRespond(PacketPtr pkt, Tick static_latency,
+ {
+     DPRINTF(MemCtrl, "Responding to Address %#x.. \n", pkt->getAddr());
+ 
++    // patch v2: internal compression-engine traffic is timing only
++    if (pkt->requestorId() == engineRequestorId) {
++        engineGarbage.push_back(pkt);
++        if (engineGarbage.size() > 512) {
++            delete engineGarbage.front();
++            engineGarbage.pop_front();
++        }
++        return;
++    }
++
+     bool needsResponse = pkt->needsResponse();
+     // do the actual memory access which also turns the packet into a
+     // response
+@@ -1178,12 +1212,144 @@ MemCtrl::pktSizeCheck(MemPacket* mem_pkt, MemInterface* mem_intr) const
+     return (mem_pkt->size <= mem_intr->bytesPerBurst());
+ }
+ 
++bool
++MemCtrl::isCritical(PacketPtr pkt)
++{
++    if (pkt->requestorId() == engineRequestorId)
++        return false;
++    for (const auto &r : critRanges) {
++        if (r.contains(pkt->getAddr()))
++            return true;
++    }
++    if (!critPrefix.empty()) {
++        const std::string name =
++            system()->getRequestorName(pkt->requestorId());
++        if (name.compare(0, critPrefix.size(), critPrefix) == 0)
++            return true;
++    }
++    return false;
++}
++
++Tick
++MemCtrl::compressionLatency(PacketPtr pkt)
++{
++    if (decompLatency == 0 || pkt->requestorId() == engineRequestorId)
++        return 0;
++    if (isCritical(pkt)) {
++        stats.critBypassReads++;
++        return 0;
++    }
++    stats.compressedReads++;
++    return decompLatency;
++}
++
++Tick
++MemCtrl::readExtraLatency(MemPacket *mem_pkt)
++{
++    PacketPtr pkt = mem_pkt->pkt;
++    if (pkt->requestorId() == engineRequestorId)
++        return 0;
++    const Tick extra = compressionLatency(pkt);
++    const double lat_ns = double(curTick() - mem_pkt->entryTime +
++                                 frontendLatency + backendLatency + extra)
++                          / 1000.0;
++    if (isCritical(pkt)) {
++        stats.critReadLat.sample(lat_ns);
++        if (lat_ns > stats.critReadMax.value())
++            stats.critReadMax = lat_ns;
++    } else {
++        stats.ncReadLat.sample(lat_ns);
++        if (lat_ns > stats.ncReadMax.value())
++            stats.ncReadMax = lat_ns;
++    }
++    return extra;
++}
++
++double
++MemCtrl::nextRand()
++{
++    // xorshift64*: deterministic, so every run is repeatable
++    rngState ^= rngState >> 12;
++    rngState ^= rngState << 25;
++    rngState ^= rngState >> 27;
++    return double((rngState * 2685821657736338717ULL) >> 11) /
++           double(1ULL << 53);
++}
++
++bool
++MemCtrl::injectEngine(Addr addr, bool is_write)
++{
++    const uint32_t burst_size = dram->bytesPerBurst();
++    const unsigned size = 64;
++    const unsigned pkt_count = divCeil(size, burst_size);
++    if (!dram->getAddrRange().contains(addr) ||
++        (is_write ? writeQueueFull(pkt_count) : readQueueFull(pkt_count))) {
++        stats.engineDropped++;
++        return false;
++    }
++    RequestPtr req = std::make_shared<Request>(addr, size, 0,
++                                               engineRequestorId);
++    PacketPtr p = new Packet(req, is_write ? MemCmd::WriteReq :
++                                             MemCmd::ReadReq);
++    p->allocate();
++    qosSchedule({ &readQueue, &writeQueue }, burst_size, p);
++    if (critPriority && numPriorities() > 1)
++        p->qosValue(0);
++    if (is_write)
++        addToWriteQueue(p, pkt_count, dram);
++    else
++        addToReadQueue(p, pkt_count, dram);
++    if (!nextReqEvent.scheduled())
++        schedule(nextReqEvent, curTick());
++    return true;
++}
++
++void
++MemCtrl::engineTraffic(Addr addr, bool is_write)
++{
++    const Addr page = addr & ~Addr(4095);
++    if (!is_write) {
++        // metadata of one 4 KB page is 64 B; a miss costs one DRAM read
++        if (nextRand() < metaMissRate &&
++            injectEngine(metaBase + ((page >> 12) << 6), false))
++            stats.engineMetaReads++;
++    } else if (nextRand() < overflowRate) {
++        // the line no longer fits: move part of the page
++        for (unsigned i = 0; i < relocLines; ++i) {
++            if (injectEngine(page + ((i * 64) & 4095), false))
++                stats.engineRelocReads++;
++            if (injectEngine(page + (((i + relocLines) * 64) & 4095), true))
++                stats.engineRelocWrites++;
++        }
++    }
++}
++
+ MemCtrl::CtrlStats::CtrlStats(MemCtrl &_ctrl)
+     : statistics::Group(&_ctrl),
+     ctrl(_ctrl),
+ 
+     ADD_STAT(readReqs, statistics::units::Count::get(),
+              "Number of read requests accepted"),
++    ADD_STAT(critBypassReads, statistics::units::Count::get(),
++             "DRAM reads of critical requestors that bypass decompression"),
++    ADD_STAT(compressedReads, statistics::units::Count::get(),
++             "DRAM reads that pay the decompression latency"),
++    ADD_STAT(engineMetaReads, statistics::units::Count::get(),
++             "Extra DRAM reads for compression metadata misses"),
++    ADD_STAT(engineRelocReads, statistics::units::Count::get(),
++             "Extra DRAM reads for relocation after write overflow"),
++    ADD_STAT(engineRelocWrites, statistics::units::Count::get(),
++             "Extra DRAM writes for relocation after write overflow"),
++    ADD_STAT(engineDropped, statistics::units::Count::get(),
++             "Engine requests dropped because a queue was full"),
++    ADD_STAT(critReadLat, statistics::units::Count::get(),
++             "Latency of critical DRAM reads at the controller (ns)"),
++    ADD_STAT(ncReadLat, statistics::units::Count::get(),
++             "Latency of non-critical DRAM reads at the controller (ns)"),
++    ADD_STAT(critReadMax, statistics::units::Count::get(),
++             "Largest critical DRAM read latency at the controller (ns)"),
++    ADD_STAT(ncReadMax, statistics::units::Count::get(),
++             "Largest non-critical DRAM read latency at the controller (ns)"),
+     ADD_STAT(writeReqs, statistics::units::Count::get(),
+              "Number of write requests accepted"),
+ 
+@@ -1285,6 +1451,8 @@ MemCtrl::CtrlStats::regStats()
+ 
+     avgRdQLen.precision(2);
+     avgWrQLen.precision(2);
++    critReadLat.init(100);
++    ncReadLat.init(100);
+ 
+     readPktSize.init(ceilLog2(ctrl.system()->cacheLineSize()) + 1);
+     writePktSize.init(ceilLog2(ctrl.system()->cacheLineSize()) + 1);
+diff --git a/src/mem/mem_ctrl.hh b/src/mem/mem_ctrl.hh
+index 917798ffa7..d09ca01c83 100644
+--- a/src/mem/mem_ctrl.hh
++++ b/src/mem/mem_ctrl.hh
+@@ -538,6 +538,27 @@ class MemCtrl : public qos::MemCtrl
+      */
+     const Tick backendLatency;
+ 
++    /** Criticality-aware compression: extra read latency and bypass */
++    const Tick decompLatency;
++    const std::string critPrefix;
++    Tick compressionLatency(PacketPtr pkt);
++
++    /** Patch v2: address-based critical regions and engine traffic */
++    const std::vector<AddrRange> critRanges;
++    const bool critPriority;
++    const double metaMissRate;
++    const double overflowRate;
++    const unsigned relocLines;
++    const Addr metaBase;
++    uint64_t rngState;
++    const RequestorID engineRequestorId;
++    std::deque<PacketPtr> engineGarbage;
++    bool isCritical(PacketPtr pkt);
++    double nextRand();
++    bool injectEngine(Addr addr, bool is_write);
++    void engineTraffic(Addr addr, bool is_write);
++    Tick readExtraLatency(MemPacket *mem_pkt);
++
+     /**
+      * Length of a command window, used to check
+      * command bandwidth
+@@ -569,6 +590,16 @@ class MemCtrl : public qos::MemCtrl
+ 
+         // All statistics that the model needs to capture
+         statistics::Scalar readReqs;
++        statistics::Scalar critBypassReads;
++        statistics::Scalar compressedReads;
++        statistics::Scalar engineMetaReads;
++        statistics::Scalar engineRelocReads;
++        statistics::Scalar engineRelocWrites;
++        statistics::Scalar engineDropped;
++        statistics::Histogram critReadLat;
++        statistics::Histogram ncReadLat;
++        statistics::Scalar critReadMax;
++        statistics::Scalar ncReadMax;
+         statistics::Scalar writeReqs;
+         statistics::Scalar readBursts;
+         statistics::Scalar writeBursts;
+diff --git a/src/sim/Process.py b/src/sim/Process.py
+index d27a009e1c..d669101559 100644
+--- a/src/sim/Process.py
++++ b/src/sim/Process.py
+@@ -51,6 +51,7 @@ class Process(SimObject):
+                             table in an architecture-specific format",
+     )
+     kvmInSE = Param.Bool("false", "initialize the process for KvmCPU in SE")
++    mem_pool = Param.Int(0, "physical page pool this process allocates from")
+     maxStackSize = Param.MemorySize("64MiB", "maximum size of the stack")
+     zeroPages = Param.Bool(
+         True,
+diff --git a/src/sim/Workload.py b/src/sim/Workload.py
+index 6e5aeefa64..9c16f7989c 100644
+--- a/src/sim/Workload.py
++++ b/src/sim/Workload.py
+@@ -137,6 +137,12 @@ class SEWorkload(Workload, metaclass=SEWorkloadMeta):
+     cxx_class = "gem5::SEWorkload"
+     abstract = True
+ 
++    pool_split = Param.Addr(
++        0,
++        "If non-zero, split memory at this address into two page pools "
++        "(pool 0 below, pool 1 above)",
++    )
++
+     @classmethod
+     def _is_compatible_with(cls, obj):
+         return False
+diff --git a/src/sim/process.cc b/src/sim/process.cc
+index fc9d4890a8..83ee1cc38c 100644
+--- a/src/sim/process.cc
++++ b/src/sim/process.cc
+@@ -154,6 +154,7 @@ Process::Process(const ProcessParams &params, EmulationPageTable *pTable,
+      * the tgid value with the old process' value.
+      */
+     _tgid = params.pid;
++    memPool = params.mem_pool;
+ 
+     exitGroup = new bool();
+     sigchld = new bool();
+@@ -337,7 +338,7 @@ Process::allocateMem(Addr vaddr, int64_t size, bool clobber)
+     }
+ 
+     const int npages = divCeil(size, page_size);
+-    const Addr paddr = seWorkload->allocPhysPages(npages);
++    const Addr paddr = seWorkload->allocPhysPages(npages, memPool);
+     const Addr pages_size = npages * page_size;
+     pTable->map(page_addr, paddr, pages_size,
+                 clobber ? EmulationPageTable::Clobber :
+@@ -387,7 +388,7 @@ Process::replicatePage(Addr vaddr, Addr new_paddr, ThreadContext *old_tc,
+                        ThreadContext *new_tc, bool allocate_page)
+ {
+     if (allocate_page)
+-        new_paddr = seWorkload->allocPhysPages(1);
++        new_paddr = seWorkload->allocPhysPages(1, memPool);
+ 
+     // Read from old physical page.
+     const size_t buf_size = pTable->pageSize();
+diff --git a/src/sim/process.hh b/src/sim/process.hh
+index 3a190e626d..ebcdd841b3 100644
+--- a/src/sim/process.hh
++++ b/src/sim/process.hh
+@@ -192,6 +192,9 @@ class Process : public SimObject
+      */
+     bool zeroPages;
+ 
++    // physical page pool used for this process
++    int memPool = 0;
++
+     EmulationPageTable *pTable;
+ 
+     // Memory proxy for initial image load.
+diff --git a/src/sim/se_workload.cc b/src/sim/se_workload.cc
+index 2b64c9bba8..1f28ad6ce6 100644
+--- a/src/sim/se_workload.cc
++++ b/src/sim/se_workload.cc
+@@ -37,7 +37,9 @@ namespace gem5
+ 
+ SEWorkload::SEWorkload(const Params &p, Addr page_shift) :
+     Workload(p), memPools(page_shift)
+-{}
++{
++    poolSplit = p.pool_split;
++}
+ 
+ void
+ SEWorkload::setSystem(System *sys)
+@@ -50,6 +52,18 @@ SEWorkload::setSystem(System *sys)
+     if (m5op_range.valid())
+         memories -= m5op_range;
+ 
++    if (poolSplit) {
++        AddrRangeList split;
++        for (const auto &r : memories) {
++            if (r.contains(poolSplit) && r.start() != poolSplit) {
++                split.push_back(AddrRange(r.start(), poolSplit));
++                split.push_back(AddrRange(poolSplit, r.end()));
++            } else {
++                split.push_back(r);
++            }
++        }
++        memories = split;
++    }
+     memPools.populate(memories);
+ }
+ 
+diff --git a/src/sim/se_workload.hh b/src/sim/se_workload.hh
+index 9a8b790d38..89b81d42a2 100644
+--- a/src/sim/se_workload.hh
++++ b/src/sim/se_workload.hh
+@@ -40,6 +40,7 @@ class SEWorkload : public Workload
+   protected:
+     /** Memory allocation objects for all physical memories in the system. */
+     MemPools memPools;
++    Addr poolSplit = 0;
+ 
+   public:
+     using Params = SEWorkloadParams;

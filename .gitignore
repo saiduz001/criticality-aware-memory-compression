@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+m5out/
+*.elf
+analysis/figs/

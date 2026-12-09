@@ -1,0 +1,11 @@
+path report: path_bdi_decomp_v2_slow.log
+corner: mos_ss, VDD = 1.08 V, STA library at 125 C
+cell arcs on path: 56, simulated at all temperatures: 56, wires: 56
+STA at 125 C: cells 12.800 ns + wires 0.010 ns = arrival 12.810 ns; setup 0.263 ns; minimum period 13.073 ns
+check at 125 C: SPICE 12.509 ns vs STA 12.800 ns for the same arcs (-2.3 %), median per-arc difference 3.1 %
+
+ T (C) mean ratio  arrival (ns) setup (ns) min period (ns) SPICE-only arrival (ns)
+   -40     1.0290        13.178      0.271          13.448                  12.882
+    25     1.0267        13.149      0.270          13.419                  12.852
+   125     1.0000        12.809      0.263          13.072                  12.518
+   150     0.9898        12.679      0.260          12.940                  12.390
